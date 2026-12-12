@@ -71,6 +71,8 @@ export type FetchWithAuthRetryOptions = {
    * throwing ends the request with its error, sending nothing more.
    */
   beforeSend?: (afterUncertainAttempt: boolean) => Promise<void>;
+  /** False hands a 429 back at once, for a caller that backs off from it itself. Defaults to true. */
+  retryOn429?: boolean;
   /**
    * Least wait before retrying a 429 that names no `Retry-After`, for a service whose quotas reset
    * on a known interval. Omitted means the usual backoff alone.
@@ -121,6 +123,21 @@ export function untilAborted<T>(wait: Promise<T>, signal: AbortSignal | null | u
     else signal.addEventListener("abort", stop, { once: true });
     wait.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
   });
+}
+
+const transportErrors = new WeakSet<object>();
+
+/**
+ * Whether the connection failed with `error`: thrown by `fetch()` after `fetchWithAuthRetry`
+ * exhausted its retries, or marked by markTransportError().
+ */
+export function isTransportError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && transportErrors.has(error);
+}
+
+/** Has isTransportError() recognize `error`, thrown while the body of an answer was read. */
+export function markTransportError(error: unknown): void {
+  if (typeof error === "object" && error !== null) transportErrors.add(error);
 }
 
 /** Waits out `ms` milliseconds, rejecting with `signal`'s reason as soon as it aborts. */
@@ -239,6 +256,7 @@ export async function fetchWithAuthRetry(
         attempt++;
         continue;
       }
+      if (!init.signal?.aborted) markTransportError(error);
       throw error;
     }
     // Every answer is counted, one that is then retried with another token included.
@@ -273,7 +291,8 @@ export async function fetchWithAuthRetry(
       }
     }
 
-    if (replayable && canRetry(response.status, idempotent) && attempt < retries - 1) {
+    let handedBack = response.status === 429 && opts.retryOn429 === false;
+    if (replayable && canRetry(response.status, idempotent) && !handedBack && attempt < retries - 1) {
       let retryAfter = response.headers.get("Retry-After");
       let delay = backoffDelayMs(attempt, retryAfter);
       if (response.status === 429 && !retryAfter && opts.rateLimitDelayMs !== undefined) {

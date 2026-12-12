@@ -11,7 +11,7 @@
 // domain-wide delegation, and no import mode. A caller can only ever reach what the connected
 // user could reach in the Chat UI.
 
-import { AccessTokenProvider, fetchWithAuthRetry, type FetchWithAuthRetryOptions } from "./auth-retry";
+import { AccessTokenProvider, fetchWithAuthRetry, markTransportError, type FetchWithAuthRetryOptions } from "./auth-retry";
 import type { ChatCardV2 } from "./chat-app-cards";
 import { chatButtonsFromRaw, chatCardsFromRaw } from "./chat-cards";
 import { readGoogleJson } from "./google-response";
@@ -29,7 +29,8 @@ const PEOPLE_API_BASE = "https://people.googleapis.com/v1";
 
 type PeopleNameRaw = { displayName?: unknown; metadata?: { primary?: boolean } };
 type PeopleEmailRaw = { value?: unknown; metadata?: { primary?: boolean } };
-type PersonResponseRaw = { requestedResourceName?: unknown; person?: { names?: unknown } } | null;
+type PersonRaw = { names?: unknown; emailAddresses?: unknown };
+type PersonResponseRaw = { requestedResourceName?: unknown; person?: PersonRaw } | null;
 type DirectoryPersonRaw = { resourceName?: unknown; names?: unknown; emailAddresses?: unknown };
 
 /** A directory profile together with every email address it answers to. */
@@ -43,15 +44,20 @@ function peopleDisplayName(names: unknown): string | undefined {
   return typeof name === "string" && name.trim() ? name.trim() : undefined;
 }
 
+/** The addresses in a People `emailAddresses` list, the primary first. */
+function peopleEmails(emailAddresses: unknown): string[] {
+  return (Array.isArray(emailAddresses) ? emailAddresses : [])
+    .filter((entry): entry is PeopleEmailRaw => typeof entry === "object" && entry !== null)
+    .toSorted((left, right) => Number(right.metadata?.primary === true) - Number(left.metadata?.primary === true))
+    .flatMap(entry => typeof entry.value === "string" && entry.value.trim() ? [entry.value.trim()] : []);
+}
+
 /** A directory profile, or undefined when it lacks the People id or email that identify it. */
 function directoryEntryFromRaw(raw: DirectoryPersonRaw): DirectoryEntry | undefined {
   // A People id is the same number Chat names the person by.
   const id = /^people\/(\d{1,32})$/.exec(String(raw.resourceName))?.[1];
   // Primary first, so the address shown for a person is the one the directory leads with.
-  const emails = (Array.isArray(raw.emailAddresses) ? raw.emailAddresses : [])
-    .filter((entry): entry is PeopleEmailRaw => typeof entry === "object" && entry !== null)
-    .toSorted((left, right) => Number(right.metadata?.primary === true) - Number(left.metadata?.primary === true))
-    .flatMap(entry => typeof entry.value === "string" && entry.value.trim() ? [entry.value.trim()] : []);
+  const emails = peopleEmails(raw.emailAddresses);
   if (id === undefined || emails.length === 0) return undefined;
   const name = peopleDisplayName(raw.names);
   return { person: { id: `users/${id}`, ...(name ? { name } : {}), email: emails[0] }, emails };
@@ -329,6 +335,8 @@ export type ChatUserRaw = {
   name?: string;
   displayName?: string;
   type?: string;
+  /** Set where the caller may see it, as on a membership read with user credentials. */
+  email?: string;
 };
 
 export type ChatSpaceRaw = {
@@ -788,6 +796,7 @@ export class ChatApi {
     path: string,
     init?: RequestInit & {
       idempotent?: boolean; base?: string; beforeSend?: (afterUncertainAttempt: boolean) => Promise<void>;
+      retryOn429?: boolean;
     },
   ): Promise<T> {
     const headers = new Headers(init?.headers);
@@ -795,7 +804,7 @@ export class ChatApi {
     if (init?.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    const { idempotent, base = CHAT_API_BASE, beforeSend, ...rest } = init ?? {};
+    const { idempotent, base = CHAT_API_BASE, beforeSend, retryOn429, ...rest } = init ?? {};
     let uncertain = false;
     const response = await this.#fetch(
       `${base}${path}`,
@@ -803,21 +812,26 @@ export class ChatApi {
       {
         operation, rateLimitDelayMs: CHAT_RATE_LIMIT_DELAY_MS, onUncertainRetry: () => { uncertain = true; },
         ...(idempotent !== undefined ? { idempotent } : {}), ...(beforeSend ? { beforeSend } : {}),
+        ...(retryOn429 !== undefined ? { retryOn429 } : {}),
       },
     );
     if (!response.ok) await chatApiFailure(operation, response, uncertain);
     if (response.status === 204) return undefined as T;
-    let body: T;
+    let text: string;
     try {
-      body = await response.json<T>();
-    } catch {
-      // Cut off while reading, rather than sent something else.
+      text = await response.text();
+    } catch (error) {
       this.signal?.throwIfAborted();
-      throw new Error(`Google Chat API ${operation} returned invalid JSON.`);
+      markTransportError(error);
+      throw error;
     }
     // Nor is an answer handed back once access was lost while it was read.
     await this.checkAccess?.();
-    return body;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      throw new Error(`Google Chat API ${operation} returned invalid JSON.`);
+    }
   }
 
   // ── Spaces ────────────────────────────────────────────────────────
@@ -1199,19 +1213,36 @@ export class ChatApi {
     spaceName: string,
     options: { pageToken?: string; pageSize?: number } = {},
   ): Promise<ChatPage<ChatMembership>> {
+    const page = await this.listRawMembers(spaceName, options);
+    return { ...page, items: page.items.flatMap(raw => chatMembershipFromRaw(raw) ?? []) };
+  }
+
+  /**
+   * As listMembers(), as Google sends them. `filter` is Chat's membership filter; groups and
+   * invitations are listed unless `showGroups` or `showInvited` is false. `retryOn429: false` throws
+   * a 429 at once, for a caller that backs off from it itself.
+   */
+  async listRawMembers(
+    spaceName: string,
+    options: {
+      pageToken?: string; pageSize?: number; filter?: string; showGroups?: boolean; showInvited?: boolean; retryOn429?: boolean;
+    } = {},
+  ): Promise<ChatPage<ChatMembershipRaw>> {
     const spaceId = chatSpaceId(spaceName);
     const params = new URLSearchParams({
       pageSize: String(options.pageSize ?? 100),
-      showGroups: "true",
-      showInvited: "true",
+      showGroups: String(options.showGroups ?? true),
+      showInvited: String(options.showInvited ?? true),
     });
+    if (options.filter) params.set("filter", options.filter);
     if (options.pageToken) params.set("pageToken", options.pageToken);
     const body = await this.#request<{
       memberships?: ChatMembershipRaw[];
       nextPageToken?: string;
-    }>("members.list", `/spaces/${spaceId}/members?${params}`);
+    }>("members.list", `/spaces/${spaceId}/members?${params}`,
+      options.retryOn429 !== undefined ? { retryOn429: options.retryOn429 } : undefined);
     return {
-      items: (body.memberships ?? []).flatMap(raw => chatMembershipFromRaw(raw) ?? []),
+      items: body.memberships ?? [],
       ...(body.nextPageToken ? { nextPageToken: body.nextPageToken } : {}),
     };
   }
@@ -1269,19 +1300,45 @@ export class ChatApi {
    * API refuses the request; network failures and malformed responses throw. At most 200 users.
    */
   async profileNames(users: readonly string[]): Promise<Map<string, string>> {
+    const names = new Map<string, string>();
+    for (const [user, person] of await this.#profiles(users, "names")) {
+      const name = peopleDisplayName(person.names);
+      if (name) names.set(user, name);
+    }
+    return names;
+  }
+
+  /**
+   * As profileNames(), with each person's primary email address too, where their profile shows one.
+   * `retries: 1` asks once, with no transient retry.
+   */
+  async profileDetails(users: readonly string[], options: { retries?: number } = {},
+  ): Promise<Map<string, { name?: string; email?: string }>> {
+    const details = new Map<string, { name?: string; email?: string }>();
+    for (const [user, person] of await this.#profiles(users, "names,emailAddresses", options)) {
+      const name = peopleDisplayName(person.names);
+      const [email] = peopleEmails(person.emailAddresses);
+      if (name || email) details.set(user, { ...(name ? { name } : {}), ...(email ? { email } : {}) });
+    }
+    return details;
+  }
+
+  /** The People profiles of `users` (`users/{user}`) found, keyed by user (see profileNames()). */
+  async #profiles(users: readonly string[], personFields: string, options: { retries?: number } = {},
+  ): Promise<Map<string, PersonRaw>> {
     const byResource = new Map<string, string>(users.flatMap(user => {
       const id = /^users\/(\d{1,32})$/.exec(user)?.[1];
       return id ? [[`people/${id}`, user] as const] : [];
     }));
-    const names = new Map<string, string>();
-    if (byResource.size === 0) return names;
-    const params = new URLSearchParams({ personFields: "names", sources: "READ_SOURCE_TYPE_PROFILE" });
+    const profiles = new Map<string, PersonRaw>();
+    if (byResource.size === 0) return profiles;
+    const params = new URLSearchParams({ personFields, sources: "READ_SOURCE_TYPE_PROFILE" });
     for (const resource of byResource.keys()) params.append("resourceNames", resource);
     const response = await this.#fetch(`${PEOPLE_API_BASE}/people:batchGet?${params}`,
-      { headers: { Accept: "application/json" } });
+      { ...(this.signal ? { signal: this.signal } : {}), headers: { Accept: "application/json" } }, options);
     if (!response.ok) {
       await response.body?.cancel();
-      return names;
+      return profiles;
     }
     const body = await readGoogleJson<{ responses?: unknown } | null>(response, {
       provider: "Google People", operation: "people.batchGet", maxBytes: 256 * 1024,
@@ -1291,10 +1348,9 @@ export class ChatApi {
       // A profile linked to a contact can answer under a different resource name, so match each
       // response by the name that was requested.
       const user = byResource.get(String(entry?.requestedResourceName));
-      const name = peopleDisplayName(entry?.person?.names);
-      if (user && name) names.set(user, name);
+      if (user && entry?.person) profiles.set(user, entry.person);
     }
-    return names;
+    return profiles;
   }
 
   // ── Reactions ─────────────────────────────────────────────────────
